@@ -6,8 +6,6 @@ using SparseMatricesCSR
 using Test
 using LinearAlgebra
 
-using PartitionedArrays: assemble_coo!
-
 function set_mumps_options(ksp)
   pc       = Ref{GridapPETSc.PETSC.PC}()
   mumpsmat = Ref{GridapPETSc.PETSC.Mat}()
@@ -32,21 +30,19 @@ function partitioned_tests(distribute,nparts)
   ngids = 7
   if length(parts) > 1
 
-    ids_partition = map(parts) do part
+    # Block partition (owned gids 1:3, 4:5 and 6:7) with ghosts, as GridapDistributed builds
+    # the partitions of its linear systems.
+    n_own = map(part -> (3,2,2)[part], parts)
+    ghost_gids, ghost_owners = map(parts) do part
       if part == 1
-        own   = OwnIndices(ngids,1,[1,2,3])
-        ghost = GhostIndices(ngids,[5,6],[2,3])
-        OwnAndGhostIndices(own,ghost)
+        [5,6], Int32[2,3]
       elseif part == 2
-        own   = OwnIndices(ngids,2,[4,5])
-        ghost = GhostIndices(ngids,[7,3,6],[3,1,3])
-        OwnAndGhostIndices(own,ghost)
+        [7,3,6], Int32[3,1,3]
       elseif part == 3
-        own   = OwnIndices(ngids,3,[6,7])
-        ghost = GhostIndices(ngids,[4],[2])
-        OwnAndGhostIndices(own,ghost)
+        [4], Int32[2]
       end
-    end
+    end |> tuple_of_arrays
+    ids_partition = map(union_ghost,variable_partition(n_own,ngids),ghost_gids,ghost_owners)
 
     I,J,V = map(parts) do part
       if part == 1
@@ -67,11 +63,7 @@ function partitioned_tests(distribute,nparts)
 
   else
 
-    ids_partition = map(parts) do part
-      own   = OwnIndices(ngids,part,collect(1:ngids))
-      ghost = GhostIndices(ngids,Int[],Int32[])
-      OwnAndGhostIndices(own,ghost)
-    end
+    ids_partition = variable_partition(map(part -> ngids, parts),ngids)
 
     I,J,V = map(parts) do part
       I = [1,2,3,1,3,4,5,5,4,5,6,7,6]
@@ -144,9 +136,14 @@ function partitioned_tests(distribute,nparts)
     GridapPETSc.destroy(x1)
   end
 
-  A = psparse!(I,J,V,partition(ids),partition(ids);discover_rows=false,discover_cols=false) |> fetch
+  # Each part only gives entries of its own rows, with columns in its local ids:
+  # the data is already assembled, so the matrix keeps rows = cols = ids.
+  A = psparse(I,J,V,partition(ids),partition(ids);assembled=true,split_format=false) |> fetch
   display(partition(A))
-  display(partition(PartitionedArrays.to_trivial_partition(A)))
+  A_global = centralize(A)
+  map_main(parts) do part
+    display(A_global)
+  end
   B = convert(PETScMatrix,A)
   PETSC.@check_error_code PETSC.MatView(B.mat[],PETSC.@PETSC_VIEWER_STDOUT_WORLD)
 
@@ -206,6 +203,22 @@ function partitioned_tests(distribute,nparts)
   solve_system_and_check_solution(A,B,v)
 
   GridapPETSc.destroy(B)
+
+  # Split-format local matrices (the PartitionedArrays default)
+  A_split = psparse(I,J,V,partition(ids),partition(ids);assembled=true) |> fetch
+  @test isa(PartitionedArrays.getany(partition(A_split)),PartitionedArrays.AbstractSplitMatrix)
+  B_split = convert(PETScMatrix,A_split)
+  solve_system_and_check_solution(A_split,B_split,v)
+  LinearAlgebra.fillstored!(B_split,PetscScalar(0.0))
+  copy!(B_split,A_split)
+  solve_system_and_check_solution(A_split,B_split,v)
+  GridapPETSc.destroy(B_split)
+
+  # Sub-assembled matrices are rejected
+  A_sub = psparse(I,J,V,partition(ids),partition(ids);assemble=false) |> fetch
+  @test !A_sub.assembled
+  @test_throws ErrorException convert(PETScMatrix,A_sub)
+
   GridapPETSc.destroy(x)
   GridapPETSc.Finalize()
 end

@@ -8,7 +8,9 @@ using PartitionedArrays
 function main(distribute,nparts)
   parts = distribute(LinearIndices((prod(nparts),)))
 
-  if GridapPETSc.libpetsc_provider !== "JULIA_PETSC_LIBRARY"
+  has_mumps = Ref{PETSC.PetscBool}()
+  @check_error_code PETSC.PetscHasExternalPackage("mumps",has_mumps)
+  if has_mumps[] != PETSC.PETSC_TRUE
     @info "Skipping DarcyTests since petsc is not configured with mumps."
     return nothing
   end

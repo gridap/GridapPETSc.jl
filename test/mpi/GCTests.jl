@@ -24,7 +24,7 @@ function report_memory_and_random_gc(distribute,nparts)
 end
 
 function main_bis(distribute,nparts)
-  main(distribute,nparts,:gmres,SubAssembledRows())
+  main(distribute,nparts,:gmres,Assembled())
   report_memory_and_random_gc(distribute,nparts)
 end
 

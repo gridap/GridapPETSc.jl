@@ -1,6 +1,46 @@
 
 # Support for PartitionedArrays
 
+# Layout requirements of the PA <-> PETSc conversions.
+#
+# PETSc distributes vectors and matrices in contiguous blocks of global ids, in rank order, and
+# the ghosted vectors created with `VecCreateGhostWithArray` alias a local array laid out as
+# [owned values; ghost values]. PartitionedArrays index partitions satisfy this when the
+# predicates below hold. They only use the local index partition (no communication), and are
+# only evaluated within `@check`. Block partitions (the default in GridapDistributed) satisfy
+# both by construction.
+
+# The owned global ids form a single contiguous, increasing block.
+function _is_blocked_partition(ids)
+  n_own = own_length(ids)
+  iszero(n_own) && return true
+  oid_to_gid = own_to_global(ids)
+  first_gid = first(oid_to_gid)
+  oid_to_gid == first_gid:(first_gid+n_own-1)
+end
+_is_blocked_partition(ids::PartitionedArrays.LocalIndicesInBlockPartition) = true
+
+# The local numbering is the owned ids first, then the ghost ids, each in their own order.
+# (`local_permutation` is the range `1:n_local` for block partitions and `OwnAndGhostIndices`.)
+_is_own_first(ids) = local_permutation(ids) == 1:local_length(ids)
+
+_is_petsc_compatible(ids) = _is_blocked_partition(ids) && _is_own_first(ids)
+
+const _PETSC_VECTOR_LAYOUT_MSG = """
+  Unsupported partition for PETSc vectors: the owned ids must be numbered locally first
+  (then the ghosts), and their global ids must be one contiguous block.
+  FE-space free-value vectors do not satisfy this; use a vector on the rows or the columns of
+  the system matrix instead (e.g. `allocate_in_range(A)` / `allocate_in_domain(A)`)."""
+
+const _PETSC_MATRIX_LAYOUT_MSG = """
+  Unsupported partition for PETSc matrices: the owned rows must be numbered locally first,
+  and the owned rows/cols must have contiguous global ids."""
+
+const _PETSC_ASSEMBLED_MSG = """
+  PETSc conversion needs an assembled PSparseMatrix (`assembled=true`).
+  Sub-assembled matrices (GridapDistributed `SubAssembled()`, `psparse(...;assemble=false)`)
+  are not supported: use `Assembled()` / `LocallyAssembled()`, or `assemble(A)`."""
+
 Base.convert(::Type{PETScVector},v::PVector) = _petsc_vector(v)
 
 function _petsc_vector(v::PVector)
@@ -14,7 +54,7 @@ function _petsc_vector(v::PVector,::DebugArray)
   rows = axes(v,1)
   values = partition(v)
   map(values,partition(rows)) do values,rows
-    @check isa(rows,OwnAndGhostIndices) "Unsupported partition for PETSc vectors" # to be consistent with MPI
+    @check _is_petsc_compatible(rows) _PETSC_VECTOR_LAYOUT_MSG # to be consistent with MPI
     oid_to_gid = own_to_global(rows)
     oid_to_value = view(values,own_to_local(rows))
     gid_to_value[oid_to_gid] = oid_to_value
@@ -31,7 +71,7 @@ function _petsc_vector(v::PVector,::MPIArray)
   N = length(rows)
 
   map(values,partition(rows)) do lid_to_value, rows
-    @check isa(rows,OwnAndGhostIndices) "Unsupported partition for PETSc vectors"
+    @check _is_petsc_compatible(rows) _PETSC_VECTOR_LAYOUT_MSG
     n_owned = own_length(rows)
     n_ghost = ghost_length(rows)
     array   = convert(Vector{PetscScalar},lid_to_value)
@@ -125,6 +165,7 @@ end
 function _copy!(pvec::PVector{T,<:MPIArray},petscvec::Vec) where T
   rows = axes(pvec,1)
   map(own_values(pvec),partition(rows)) do values, indices
+    @check _is_blocked_partition(indices) _PETSC_VECTOR_LAYOUT_MSG
     lg = _get_local_ghost_vector(petscvec)
     if (isa(lg,PETScVector)) # A) petsc_vec is a ghosted vector
       # Only copying owned DoFs. This should be followed by
@@ -156,7 +197,7 @@ end
 function _copy!(petscvec::Vec,pvec::PVector{T,<:MPIArray}) where T
   rows = axes(pvec,1)
   map(own_values(pvec),partition(rows)) do values, indices
-    @check isa(indices,OwnAndGhostIndices) "Unsupported partition for PETSc vectors"
+    @check _is_blocked_partition(indices) _PETSC_VECTOR_LAYOUT_MSG
     lg = _get_local_ghost_vector(petscvec)
     if (isa(lg,PETScVector)) # A) petscvec is a ghosted vector
       lx=_get_local_vector(lg)
@@ -186,18 +227,26 @@ function _petsc_matrix(a::PSparseMatrix)
   _petsc_matrix(a,values)
 end
 
-function _petsc_matrix(a::PSparseMatrix,::DebugArray)
+# Checks shared by all the PSparseMatrix -> PETSc conversions (DebugArray checks are the same
+# as the MPI ones, to be consistent with MPI).
+function _petsc_check_matrix(a::PSparseMatrix)
+  @notimplementedif !a.assembled _PETSC_ASSEMBLED_MSG
   rows, cols = axes(a)
   map(partition(rows),partition(cols)) do rows,cols
-    @check isa(rows,OwnAndGhostIndices) "Not supported partition for PETSc matrices" # to be consistent with MPI
-    @check isa(cols,OwnAndGhostIndices) "Not supported partition for PETSc matrices" # to be consistent with MPI
+    @check _is_petsc_compatible(rows) _PETSC_MATRIX_LAYOUT_MSG
+    @check _is_blocked_partition(cols) _PETSC_MATRIX_LAYOUT_MSG
   end
-  a_main = PartitionedArrays.to_trivial_partition(a) # Assemble global matrix in MAIN
-  A = PartitionedArrays.getany(partition(a_main))
+  nothing
+end
+
+function _petsc_matrix(a::PSparseMatrix,::DebugArray)
+  _petsc_check_matrix(a)
+  A = centralize(a) # Global matrix (in global numbering), assembled in every part
   convert(PETScMatrix,A)
 end
 
 function _petsc_matrix(a::PSparseMatrix,::MPIArray)
+  _petsc_check_matrix(a)
   rows, cols = axes(a)
   values = partition(a)
   comm = values.comm # Not sure about this
@@ -205,9 +254,6 @@ function _petsc_matrix(a::PSparseMatrix,::MPIArray)
   M = length(rows)
   N = length(cols)
   map(values,partition(rows),partition(cols)) do values,rows,cols
-    @check isa(rows,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-    @check isa(cols,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-
     m = own_length(rows)
     n = own_length(cols)
     i, j, v = _petsc_local_matrix_entries(values,rows,cols)
@@ -220,9 +266,10 @@ function _petsc_matrix(a::PSparseMatrix,::MPIArray)
   return b
 end
 
+# Entries of the own rows of a local matrix, as a 0-based CSR (`i`, `v`) with 0-based global
+# column ids (`j`). Rows are the own rows, in own order (i.e., in increasing global id).
 function _petsc_local_matrix_entries(mat::SparseMatrixCSR{B,PetscScalar,PetscInt},rows,cols) where B
-  @check isa(rows,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-  @check isa(cols,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
+  @check _is_petsc_compatible(rows) _PETSC_MATRIX_LAYOUT_MSG
   @check isone(B) || iszero(B) "Only 0/1-indexed CSR matrices supported"
   u = PetscInt(1)
 
@@ -242,45 +289,38 @@ function _petsc_local_matrix_entries(mat::SparseMatrixCSR{B,PetscScalar,PetscInt
   return i, j, v
 end
 
+# Any other local matrix (CSC, CSR with other types, PartitionedArrays' split format, ...) is
+# converted to CSR first. For split-format matrices this needs a sparse `convert` method:
+# GridapDistributed provides one (to be moved to PartitionedArrays); otherwise
+# SparseMatricesCSR's generic (dense) fallback is used, which is correct but O(m*n).
 function _petsc_local_matrix_entries(mat,rows,cols)
   csr = convert(SparseMatrixCSR{0,PetscScalar,PetscInt},mat)
   return _petsc_local_matrix_entries(csr,rows,cols)
 end
 
-function _copy!(petscmat::Mat,mat::PSparseMatrix{T,<:DebugArray}) where {T}
+# Insert the own rows of `mat` into `petscmat`, with global ids. Same for DebugArray (`petscmat`
+# is the sequential global matrix) and MPI (`petscmat` is distributed as `mat`).
+_copy!(petscmat::Mat,mat::PSparseMatrix{T,<:DebugArray}) where T = _petsc_copy_own_rows!(petscmat,mat)
+_copy!(petscmat::Mat,mat::PSparseMatrix{T,<:MPIArray}) where T = _petsc_copy_own_rows!(petscmat,mat)
+
+function _petsc_copy_own_rows!(petscmat::Mat,mat::PSparseMatrix)
+  _petsc_check_matrix(mat)
   rows, cols = axes(mat)
   values = partition(mat)
   map(values,partition(rows),partition(cols)) do values, rows, cols
-    @check isa(rows,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-    @check isa(cols,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-    Tm  = SparseMatrixCSR{0,PetscScalar,PetscInt}
-    csr = convert(Tm,values)
-    ia  = csr.rowptr
-    ja  = csr.colval
-    a   = csr.nzval
-
-    rows_own_to_local    = own_to_local(rows)
-    rows_local_to_global = local_to_global(rows)
-    cols_local_to_global = local_to_global(cols)
-
-    maxnnz = maximum(map(i -> ia[i+1]-ia[i], 1:csr.m))
-    petsc_row  = Vector{PetscInt}(undef,1)
-    petsc_cols = Vector{PetscInt}(undef,maxnnz)
-    for row_lid in rows_own_to_local
-      petsc_row[1] = PetscInt(rows_local_to_global[row_lid]-1)
-      for (col_counter,j) in enumerate(ia[row_lid]+1:ia[row_lid+1])
-        col_lid = ja[j]+1
-        petsc_cols[col_counter] = PetscInt(cols_local_to_global[col_lid]-1)
-      end
-      num_nz = ia[row_lid+1]-ia[row_lid]
-      petsc_nzvals = view(a,ia[row_lid]+1:ia[row_lid+1])
-      PETSC.MatSetValues(petscmat.ptr,
-                         PetscInt(1),
-                         petsc_row,
-                         num_nz,
-                         petsc_cols,
-                         petsc_nzvals,
-                         PETSC.INSERT_VALUES)
+    ia, ja, a = _petsc_local_matrix_entries(values,rows,cols)
+    rows_own_to_global = own_to_global(rows)
+    petsc_row = Vector{PetscInt}(undef,1)
+    for (own_row,gid) in enumerate(rows_own_to_global)
+      petsc_row[1] = PetscInt(gid-1)
+      range = (ia[own_row]+1):ia[own_row+1]
+      @check_error_code PETSC.MatSetValues(petscmat.ptr,
+                                           PetscInt(1),
+                                           petsc_row,
+                                           PetscInt(length(range)),
+                                           view(ja,range),
+                                           view(a,range),
+                                           PETSC.INSERT_VALUES)
     end
   end
   @check_error_code PETSC.MatAssemblyBegin(petscmat.ptr, PETSC.MAT_FINAL_ASSEMBLY)
@@ -289,43 +329,3 @@ end
 
 _copy!(::PSparseMatrix{T,<:DebugArray},::Mat) where T = @notimplemented
 _copy!(::PSparseMatrix{T,<:MPIArray},::Mat) where T = @notimplemented
-
-function _copy!(petscmat::Mat,mat::PSparseMatrix{T,<:MPIArray}) where T
-  rows, cols = axes(mat)
-  values = partition(mat)
-  map(values,partition(rows),partition(cols)) do values, rows, cols
-    @check isa(rows,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-    @check isa(cols,OwnAndGhostIndices) "Not supported partition for PETSc matrices"
-    Tm  = SparseMatrixCSR{0,PetscScalar,PetscInt}
-    csr = convert(Tm,values)
-    ia  = csr.rowptr
-    ja  = csr.colval
-    a   = csr.nzval
-
-    rows_own_to_local    = own_to_local(rows)
-    rows_local_to_global = local_to_global(rows)
-    cols_local_to_global = local_to_global(cols)
-
-    maxnnz = maximum(map(i -> ia[i+1]-ia[i], 1:csr.m))
-    petsc_row  = Vector{PetscInt}(undef,1)
-    petsc_cols = Vector{PetscInt}(undef,maxnnz)
-    for row_lid in rows_own_to_local
-      petsc_row[1] = PetscInt(rows_local_to_global[row_lid]-1)
-      for (col_counter,j) in enumerate(ia[row_lid]+1:ia[row_lid+1])
-        col_lid = ja[j]+1
-        petsc_cols[col_counter] = PetscInt(cols_local_to_global[col_lid]-1)
-      end
-      num_nz = ia[row_lid+1]-ia[row_lid]
-      petsc_nzvals = view(a,ia[row_lid]+1:ia[row_lid+1])
-      PETSC.MatSetValues(petscmat.ptr,
-                         PetscInt(1),
-                         petsc_row,
-                         num_nz,
-                         petsc_cols,
-                         petsc_nzvals,
-                         PETSC.INSERT_VALUES)
-    end
-  end
-  @check_error_code PETSC.MatAssemblyBegin(petscmat.ptr, PETSC.MAT_FINAL_ASSEMBLY)
-  @check_error_code PETSC.MatAssemblyEnd(petscmat.ptr, PETSC.MAT_FINAL_ASSEMBLY)
-end

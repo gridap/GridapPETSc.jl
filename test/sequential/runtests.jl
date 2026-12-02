@@ -13,6 +13,8 @@ end
 
 @time @testset "PLaplacianTests" begin include("PLaplacianTests.jl") end
 
+@time @testset "DarcyTests" begin include("DarcyTests.jl") end
+
 if MPI.Initialized()
     MPI.Finalize()
 end

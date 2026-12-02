@@ -46,7 +46,9 @@ end
 
 function main(distribute,nparts)
   main(distribute,nparts,:gmres)
-  if GridapPETSc.libpetsc_provider === "JULIA_PETSC_LIBRARY"
+  has_mumps = Ref{PETSC.PetscBool}()
+  @check_error_code PETSC.PetscHasExternalPackage("mumps",has_mumps)
+  if has_mumps[] == PETSC.PETSC_TRUE
     main(distribute,nparts,:mumps)
   end
 end
@@ -60,8 +62,8 @@ function main(distribute,nparts,solver)
     error()
   end
   GridapPETSc.with(args=split(options)) do
-    main(distribute,nparts,solver,FullyAssembledRows())
-    main(distribute,nparts,solver,SubAssembledRows())
+    main(distribute,nparts,solver,LocallyAssembled())
+    main(distribute,nparts,solver,Assembled())
   end
 end
 

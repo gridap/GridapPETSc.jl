@@ -27,7 +27,9 @@ end
 
 function main(distribute,nparts)
   main(distribute,nparts,:cg)
-  if GridapPETSc.libpetsc_provider === "JULIA_PETSC_LIBRARY"
+  has_mumps = Ref{PETSC.PetscBool}()
+  @check_error_code PETSC.PetscHasExternalPackage("mumps",has_mumps)
+  if has_mumps[] == PETSC.PETSC_TRUE
     main(distribute,nparts,:mumps)
   end
 end

@@ -159,8 +159,9 @@ function _setup_cache(x::AbstractVector,nls::PETScNonlinearSolver,op::NonlinearO
   # Function, and thus has the data layout of the FE space (i.e., local DOFs
   # include all DOFs touched by local cells, i.e., owned and ghost cells).
   # On the other hand, res_petsc has the data layout of the rows of the
-  # distributed linear system (e.g., local DoFs only include those touched from owned
-  # cells/facets during assembly, assuming the SubAssembledRows strategy).
+  # distributed linear system: owned rows first (with contiguous global ids), then the
+  # ghost rows touched during assembly (GridapDistributed's Assembled() /
+  # LocallyAssembled() strategies), as required by the PETSc conversions.
   # The following lines of code generate a version of x, namely, x_sys_layout, with the
   # same data layout as the columns of jac_mat_A, but the contents of x
   # (for the owned dof values).

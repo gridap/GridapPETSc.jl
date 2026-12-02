@@ -90,6 +90,7 @@ end
 @wrapper(:PetscFinalize,PetscErrorCode,(),(),"https://petsc.org/release/manualpages/Sys/PetscFinalize/")
 @wrapper(:PetscFinalized,PetscErrorCode,(Ptr{PetscBool},),(flag,),"https://petsc.org/release/manualpages/Sys/PetscFinalized/")
 @wrapper(:PetscInitialized,PetscErrorCode,(Ptr{PetscBool},),(flag,),"https://petsc.org/release/manualpages/Sys/PetscInitialized/")
+@wrapper(:PetscHasExternalPackage,PetscErrorCode,(Cstring,Ptr{PetscBool}),(pkg,has),"https://petsc.org/release/manualpages/Sys/PetscHasExternalPackage/")
 
 # viewer related functions
 

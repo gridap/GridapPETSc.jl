@@ -9,7 +9,9 @@ options = "-ksp_converged_reason -ksp_monitor -ksp_type preonly -pc_type lu -pc_
 
 out = GridapPETSc.with(args=split(options)) do
 
-  if PETSC.MatMumpsSetIcntl_handle[] == C_NULL
+  has_mumps = Ref{PETSC.PetscBool}()
+  @check_error_code PETSC.PetscHasExternalPackage("mumps",has_mumps)
+  if has_mumps[] != PETSC.PETSC_TRUE
     @info "Skipping DarcyDriver since petsc is not configured with mumps."
     return nothing
   end
